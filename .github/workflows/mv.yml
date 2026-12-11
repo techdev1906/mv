@@ -1,21 +1,33 @@
-name: Exponer Sesión con Upterm
+name: Upterm Público con Pasos Separados
 
 on:
-  workflow_dispatch: # Permite activarlo manualmente desde la pestaña Actions
+  workflow_dispatch:
 
 jobs:
   debug:
     runs-on: ubuntu-latest
-    timeout-minutes: 360 # Límite máximo de 6 horas en runners de GitHub
+    timeout-minutes: 360
 
     steps:
-      - name: Checkout del código
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Iniciar sesión de Upterm
+      - name: Iniciar Upterm (detached, público)
+        id: upterm
         uses: owenthereal/action-upterm@v2
         with:
-          # Restringe el acceso solo a tu usuario de GitHub por seguridad
           limit-access-to-actor: false
-          # Tiempo de espera para que alguien se conecte (ej. 30 min)
-          wait-timeout-minutes: 30
+          detached: true
+          wait-timeout-minutes: 0
+
+      - name: Mostrar credenciales SSH
+        run: |
+          echo "=== Cadena de conexión SSH ==="
+          echo "${{ steps.upterm.outputs.ssh-command }}"
+          echo "==============================="
+
+      - name: Mantener run vivo
+        run: |
+          echo "Run activo. Conéctate por SSH usando la cadena mostrada arriba."
+          echo "El job se mantendrá hasta el límite de 6 horas o hasta que lo canceles."
+          sleep 21600  # 6 horas (límite máximo del runner)
