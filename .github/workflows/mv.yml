@@ -1,0 +1,21 @@
+name: Exponer Sesión con Upterm
+
+on:
+  workflow_dispatch: # Permite activarlo manualmente desde la pestaña Actions
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 # Límite máximo de 6 horas en runners de GitHub
+
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4
+
+      - name: Iniciar sesión de Upterm
+        uses: owenthereal/action-upterm@v2
+        with:
+          # Restringe el acceso solo a tu usuario de GitHub por seguridad
+          limit-access-to-actor: false
+          # Tiempo de espera para que alguien se conecte (ej. 30 min)
+          wait-timeout-minutes: 30
