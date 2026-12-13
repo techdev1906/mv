@@ -1,4 +1,4 @@
-name: Servidor Puente Python
+name: Servidor Puente Python + Web Terminal
 
 on:
   workflow_dispatch:
@@ -21,41 +21,133 @@ jobs:
         run: |
           pip install fastapi uvicorn
 
-      - name: Crear archivo del servidor
+      # --- PASO 1: CREAR EL ARCHIVO HTML ---
+      - name: Crear interfaz HTML
+        run: |
+          cat << 'EOF' > terminal.html
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+              <meta charset="UTF-8">
+              <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+              <title>Terminal Remota</title>
+              <style>
+                  :root { --bg-color: #000000; --text-color: #4af626; --prompt-color: #00aaff; }
+                  body { background-color: var(--bg-color); color: var(--text-color); font-family: 'Courier New', Courier, monospace; margin: 0; padding: 10px; height: 100vh; display: flex; flex-direction: column; box-sizing: border-box; overflow: hidden; }
+                  #output { flex-grow: 1; overflow-y: auto; white-space: pre-wrap; word-wrap: break-word; font-size: 14px; padding-bottom: 10px; }
+                  .prompt { color: var(--prompt-color); font-weight: bold; }
+                  .error { color: #ff5555; }
+                  .input-line { display: flex; align-items: center; background-color: var(--bg-color); padding-top: 5px; border-top: 1px solid #333; }
+                  #cmd-input { background: transparent; border: none; color: var(--text-color); font-family: inherit; font-size: 14px; flex-grow: 1; outline: none; padding-left: 5px; }
+                  ::-webkit-scrollbar { width: 0px; background: transparent; }
+              </style>
+          </head>
+          <body>
+              <div id="output">
+                  <div>Bienvenido a la Terminal Remota.</div>
+                  <div>Escribe un comando y presiona Enter.</div>
+                  <br>
+              </div>
+              <div class="input-line">
+                  <span class="prompt">$</span>
+                  <input type="text" id="cmd-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" autofocus>
+              </div>
+              <script>
+                  // La URL se detecta automáticamente, no necesitas cambiarla
+                  const API_URL = window.location.origin + "/ejecutar";
+                  const TOKEN = "MiTokenSuperSecreto123"; // <--- CAMBIA ESTO SI QUIERES
+
+                  const outputDiv = document.getElementById('output');
+                  const inputField = document.getElementById('cmd-input');
+                  let history = [];
+                  let historyIndex = -1;
+
+                  function printText(text, isError = false) {
+                      const div = document.createElement('div');
+                      if (isError) div.className = 'error';
+                      div.textContent = text;
+                      outputDiv.appendChild(div);
+                      outputDiv.scrollTop = outputDiv.scrollHeight;
+                  }
+
+                  async function executeCommand(cmd) {
+                      if (!cmd.trim()) return;
+                      printText(`$ ${cmd}`);
+                      history.push(cmd);
+                      historyIndex = history.length;
+
+                      try {
+                          const response = await fetch(API_URL, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ token: TOKEN, cmd: cmd })
+                          });
+                          const data = await response.json();
+                          if (data.status === 'ok') {
+                              if (data.salida) printText(data.salida);
+                          } else {
+                              printText(`Error: ${data.salida}`, true);
+                          }
+                      } catch (error) {
+                          printText(`Error de conexión: ${error.message}`, true);
+                      }
+                      outputDiv.scrollTop = outputDiv.scrollHeight;
+                  }
+
+                  inputField.addEventListener('keydown', function(e) {
+                      if (e.key === 'Enter') {
+                          const cmd = inputField.value;
+                          inputField.value = '';
+                          executeCommand(cmd);
+                      } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          if (historyIndex > 0) { historyIndex--; inputField.value = history[historyIndex]; }
+                      } else if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          if (historyIndex < history.length - 1) { historyIndex++; inputField.value = history[historyIndex]; }
+                          else { historyIndex = history.length; inputField.value = ''; }
+                      }
+                  });
+                  document.body.addEventListener('click', () => { inputField.focus(); });
+              </script>
+          </body>
+          </html>
+          EOF
+
+      # --- PASO 2: CREAR EL SERVIDOR PYTHON (MODIFICADO) ---
+      - name: Crear archivo del servidor Python
         run: |
           cat << 'EOF' > server.py
           from fastapi import FastAPI, HTTPException
+          from fastapi.responses import FileResponse
           from pydantic import BaseModel
           import subprocess
           import os
 
           app = FastAPI()
-          
-          # Una "contraseña" simple para que nadie más use tu servidor
-          TOKEN_SECRETO = "MiTokenSuperSecreto123"
+          TOKEN_SECRETO = "MiTokenSuperSecreto123" # <--- CAMBIA ESTO
 
           class Comando(BaseModel):
               token: str
               cmd: str
 
+          # NUEVO: Sirve el archivo HTML cuando entras a la raíz
+          @app.get("/")
+          def read_root():
+              return FileResponse("terminal.html")
+
           @app.post("/ejecutar")
           def ejecutar_comando(datos: Comando):
               if datos.token != TOKEN_SECRETO:
                   raise HTTPException(status_code=401, detail="Token incorrecto")
-              
               try:
-                  # Ejecuta el comando en la máquina virtual (GitHub Runner)
                   resultado = subprocess.run(
-                      datos.cmd, 
-                      shell=True, 
-                      capture_output=True, 
-                      text=True, 
-                      timeout=30
+                      datos.cmd, shell=True, capture_output=True, text=True, timeout=60
                   )
                   salida = resultado.stdout + resultado.stderr
                   return {"status": "ok", "salida": salida if salida else "Comando ejecutado sin salida."}
               except subprocess.TimeoutExpired:
-                  return {"status": "error", "salida": "El comando tardó más de 30 segundos."}
+                  return {"status": "error", "salida": "El comando tardó más de 60 segundos."}
               except Exception as e:
                   return {"status": "error", "salida": str(e)}
           EOF
@@ -67,18 +159,12 @@ jobs:
 
       - name: Levantar servidor y Túnel Cloudflare
         run: |
-          # Inicia el servidor Python en segundo plano
           uvicorn server:app --host 127.0.0.1 --port 8000 &
-          
-          # Levanta el túnel de Cloudflare apuntando al puerto 8000
           cloudflared tunnel --url http://127.0.0.1:8000 > cloudflare.log 2>&1 &
-          
-          # Espera a que Cloudflare asigne la URL
           sleep 10
-          
-          echo "=== URL DE TU SERVIDOR PYTHON ==="
+          echo "=== URL DE TU TERMINAL WEB ==="
           grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' cloudflare.log | head -n 1
-          echo "================================="
+          echo "=============================="
 
       - name: Mantener vivo
         run: sleep 21600
