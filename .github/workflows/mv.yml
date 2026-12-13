@@ -1,10 +1,10 @@
-name: Upterm Público con Pasos Separados
+name: Servidor Puente Python
 
 on:
   workflow_dispatch:
 
 jobs:
-  debug:
+  puente:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -12,30 +12,73 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # --- PASO AÑADIDO: Inyectar tu clave pública de Admin Hands ---
-      - name: Configurar clave pública SSH
-        run: |
-          mkdir -p ~/.ssh
-          echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMxYT3KJa08JmqZiU0JeviUcEww8nmfNUIjuMy0blgb3 admin-hands-android" >> ~/.ssh/authorized_keys
-          chmod 700 ~/.ssh
-          chmod 600 ~/.ssh/authorized_keys
-
-      - name: Iniciar Upterm (detached, público)
-        id: upterm
-        uses: owenthereal/action-upterm@v2
+      - name: Configurar Python
+        uses: actions/setup-python@v5
         with:
-          limit-access-to-actor: false
-          detached: true
-          wait-timeout-minutes: 0
+          python-version: '3.10'
 
-      - name: Mostrar credenciales SSH
+      - name: Instalar dependencias
         run: |
-          echo "=== Cadena de conexión SSH ==="
-          echo "${{ steps.upterm.outputs.ssh-command }}"
-          echo "==============================="
+          pip install fastapi uvicorn
 
-      - name: Mantener run vivo
+      - name: Crear archivo del servidor
         run: |
-          echo "Run activo. Conéctate por SSH usando la cadena mostrada arriba."
-          echo "El job se mantendrá hasta el límite de 6 horas o hasta que lo canceles."
-          sleep 21600  # 6 horas (límite máximo del runner)
+          cat << 'EOF' > server.py
+          from fastapi import FastAPI, HTTPException
+          from pydantic import BaseModel
+          import subprocess
+          import os
+
+          app = FastAPI()
+          
+          # Una "contraseña" simple para que nadie más use tu servidor
+          TOKEN_SECRETO = "MiTokenSuperSecreto123"
+
+          class Comando(BaseModel):
+              token: str
+              cmd: str
+
+          @app.post("/ejecutar")
+          def ejecutar_comando(datos: Comando):
+              if datos.token != TOKEN_SECRETO:
+                  raise HTTPException(status_code=401, detail="Token incorrecto")
+              
+              try:
+                  # Ejecuta el comando en la máquina virtual (GitHub Runner)
+                  resultado = subprocess.run(
+                      datos.cmd, 
+                      shell=True, 
+                      capture_output=True, 
+                      text=True, 
+                      timeout=30
+                  )
+                  salida = resultado.stdout + resultado.stderr
+                  return {"status": "ok", "salida": salida if salida else "Comando ejecutado sin salida."}
+              except subprocess.TimeoutExpired:
+                  return {"status": "error", "salida": "El comando tardó más de 30 segundos."}
+              except Exception as e:
+                  return {"status": "error", "salida": str(e)}
+          EOF
+
+      - name: Instalar Cloudflared
+        run: |
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared-linux-amd64.deb
+
+      - name: Levantar servidor y Túnel Cloudflare
+        run: |
+          # Inicia el servidor Python en segundo plano
+          uvicorn server:app --host 127.0.0.1 --port 8000 &
+          
+          # Levanta el túnel de Cloudflare apuntando al puerto 8000
+          cloudflared tunnel --url http://127.0.0.1:8000 > cloudflare.log 2>&1 &
+          
+          # Espera a que Cloudflare asigne la URL
+          sleep 10
+          
+          echo "=== URL DE TU SERVIDOR PYTHON ==="
+          grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' cloudflare.log | head -n 1
+          echo "================================="
+
+      - name: Mantener vivo
+        run: sleep 21600
