@@ -12,6 +12,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # --- PASO AÑADIDO: Inyectar tu clave pública de Admin Hands ---
+      - name: Configurar clave pública SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMxYT3KJa08JmqZiU0JeviUcEww8nmfNUIjuMy0blgb3 admin-hands-android" >> ~/.ssh/authorized_keys
+          chmod 700 ~/.ssh
+          chmod 600 ~/.ssh/authorized_keys
+
       - name: Iniciar Upterm (detached, público)
         id: upterm
         uses: owenthereal/action-upterm@v2
