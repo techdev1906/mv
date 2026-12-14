@@ -2,11 +2,26 @@ name: Servidor Puente Python + Web Terminal
 
 on:
   workflow_dispatch:
+  schedule:
+    # Relanza cada 5h30m (UTC). GitHub cron puede retrasarse ~10-15 min.
+    - cron: '30 */5 * * *'
+
+concurrency:
+  group: puente-terminal
+  cancel-in-progress: false   # no matar el run anterior mientras hace backup
+
+env:
+  S3_BASE:     "https://s3.todus.cu/videodown"
+  S3_PREFIX:   "x7k9m2p4q8w1"     # <-- cámbialo por algo tuyo, ofusca el path
+  BACKUP_NAME: "estado-run.tar.gz"
+  TOKEN_WEB:   "MiTokenSuperSecreto123"   # <-- cámbialo
+  INTERVAL:    "19800"            # 5h30m en segundos
+  JOB_DEADLINE_MIN: "340"         # margen bajo timeout-minutes: 350
 
 jobs:
   puente:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 350
 
     steps:
       - name: Checkout
@@ -18,11 +33,45 @@ jobs:
           python-version: '3.10'
 
       - name: Instalar dependencias
-        run: |
-          pip install fastapi uvicorn
+        run: pip install fastapi uvicorn
 
-      # --- PASO 1: CREAR EL ARCHIVO HTML ---
-      - name: Crear interfaz HTML
+      # ---------------------------------------------------------------
+      # 1) RESTAURAR ESTADO PREVIO DESDE S3
+      # ---------------------------------------------------------------
+      - name: Restaurar backup desde S3 (si existe)
+        run: |
+          set +e
+          LATEST_URL="${S3_BASE}/${S3_PREFIX}/latest.txt"
+          echo "Buscando puntero latest: $LATEST_URL"
+
+          # Descargar el puntero latest.txt que contiene el nombre del tar
+          code=$(curl -s -o /tmp/latest.txt -w "%{http_code}" "$LATEST_URL")
+          echo "latest.txt -> HTTP $code"
+          cat /tmp/latest.txt 2>/dev/null || true
+
+          if [ "$code" = "200" ] && [ -s /tmp/latest.txt ]; then
+            TAR_NAME=$(cat /tmp/latest.txt | tr -d '\r\n ')
+            echo "Backup apuntado: $TAR_NAME"
+            TAR_URL="${S3_BASE}/${S3_PREFIX}/${TAR_NAME}"
+            code2=$(curl -s -o /tmp/backup.tar.gz -w "%{http_code}" "$TAR_URL")
+            echo "Descarga tar -> HTTP $code2"
+            if [ "$code2" = "200" ] && [ -s /tmp/backup.tar.gz ]; then
+              echo "Tamaño backup: $(stat -c%s /tmp/backup.tar.gz) bytes"
+              tar -xzf /tmp/backup.tar.gz -C "$GITHUB_WORKSPACE" 2>/dev/null \
+                && echo "✅ Backup restaurado" \
+                || echo "⚠️ No se pudo extraer (¿corrupto?)"
+            else
+              echo "⚠️ No se pudo descargar el tar apuntado"
+            fi
+          else
+            echo "No hay backup previo. Arrancando limpio."
+          fi
+          set -e
+
+      # ---------------------------------------------------------------
+      # 2) CREAR HTML (UI estilo Termux)
+      # ---------------------------------------------------------------
+      - name: Crear interfaz HTML (estilo Termux)
         run: |
           cat << 'EOF' > terminal.html
           <!DOCTYPE html>
@@ -30,108 +79,168 @@ jobs:
           <head>
               <meta charset="UTF-8">
               <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-              <title>Terminal Remota</title>
+              <title>Termux Web</title>
               <style>
-                  :root { --bg-color: #000000; --text-color: #4af626; --prompt-color: #00aaff; }
-                  body { background-color: var(--bg-color); color: var(--text-color); font-family: 'Courier New', Courier, monospace; margin: 0; padding: 10px; height: 100vh; display: flex; flex-direction: column; box-sizing: border-box; overflow: hidden; }
-                  #output { flex-grow: 1; overflow-y: auto; white-space: pre-wrap; word-wrap: break-word; font-size: 14px; padding-bottom: 10px; }
-                  .prompt { color: var(--prompt-color); font-weight: bold; }
-                  .error { color: #ff5555; }
-                  .input-line { display: flex; align-items: center; background-color: var(--bg-color); padding-top: 5px; border-top: 1px solid #333; }
-                  #cmd-input { background: transparent; border: none; color: var(--text-color); font-family: inherit; font-size: 14px; flex-grow: 1; outline: none; padding-left: 5px; }
-                  ::-webkit-scrollbar { width: 0px; background: transparent; }
+                  :root {
+                      --bg:     #000000;
+                      --fg:     #ffffff;
+                      --prompt: #00ff00;
+                      --cursor: #a0a0a0;
+                      --sel:    #3a5f8a;
+                      --err:    #ff5555;
+                  }
+                  * { box-sizing: border-box; }
+                  html, body {
+                      margin: 0; padding: 0; height: 100%;
+                      background: var(--bg); color: var(--fg);
+                      font-family: 'Roboto Mono', 'Droid Sans Mono', 'Courier New', monospace;
+                      font-size: 14px; line-height: 1.25;
+                      overflow: hidden;
+                      -webkit-font-smoothing: antialiased;
+                      -webkit-tap-highlight-color: transparent;
+                  }
+                  body {
+                      display: flex; flex-direction: column;
+                      padding: 4px 6px 0 6px;
+                  }
+                  ::selection { background: var(--sel); color: #fff; }
+                  #output {
+                      flex: 1 1 auto; overflow-y: auto;
+                      white-space: pre-wrap; word-break: break-all;
+                      padding: 0 0 6px 0;
+                      scrollbar-width: none;
+                  }
+                  #output::-webkit-scrollbar { width: 0; height: 0; }
+                  .input-line {
+                      display: flex; align-items: center;
+                      padding: 2px 0 6px 0;
+                      background: var(--bg); border: none;
+                  }
+                  .prompt {
+                      color: var(--prompt); font-weight: normal;
+                      margin-right: 6px; user-select: none;
+                      white-space: pre;
+                  }
+                  #cmd-input {
+                      flex: 1 1 auto; background: transparent;
+                      border: none; outline: none;
+                      color: var(--fg); font: inherit;
+                      caret-color: var(--cursor); padding: 0;
+                  }
+                  #cmd-input::placeholder { color: #555; }
+                  .error { color: var(--err); }
+                  .cmd-echo { color: var(--fg); }
+                  .cmd-echo .prompt { color: var(--prompt); }
               </style>
           </head>
           <body>
-              <div id="output">
-                  <div>Bienvenido a la Terminal Remota.</div>
-                  <div>Escribe un comando y presiona Enter.</div>
-                  <br>
-              </div>
+              <div id="output"></div>
               <div class="input-line">
-                  <span class="prompt">$</span>
-                  <input type="text" id="cmd-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" autofocus>
+                  <span class="prompt">~ $</span>
+                  <input type="text" id="cmd-input"
+                         autocomplete="off" autocorrect="off"
+                         autocapitalize="off" spellcheck="false" autofocus>
               </div>
               <script>
-                  // La URL se detecta automáticamente, no necesitas cambiarla
                   const API_URL = window.location.origin + "/ejecutar";
-                  const TOKEN = "MiTokenSuperSecreto123"; // <--- CAMBIA ESTO SI QUIERES
+                  const TOKEN   = "__TOKEN_WEB__";
 
-                  const outputDiv = document.getElementById('output');
+                  const outputDiv  = document.getElementById('output');
                   const inputField = document.getElementById('cmd-input');
                   let history = [];
-                  let historyIndex = -1;
+                  let historyIndex = 0;
 
-                  function printText(text, isError = false) {
+                  function printLine(text, cls = '') {
                       const div = document.createElement('div');
-                      if (isError) div.className = 'error';
+                      if (cls) div.className = cls;
                       div.textContent = text;
                       outputDiv.appendChild(div);
                       outputDiv.scrollTop = outputDiv.scrollHeight;
                   }
 
+                  function echoCommand(cmd) {
+                      const div = document.createElement('div');
+                      div.className = 'cmd-echo';
+                      const p = document.createElement('span');
+                      p.className = 'prompt';
+                      p.textContent = '~ $ ';
+                      div.appendChild(p);
+                      div.appendChild(document.createTextNode(cmd));
+                      outputDiv.appendChild(div);
+                      outputDiv.scrollTop = outputDiv.scrollHeight;
+                  }
+
                   async function executeCommand(cmd) {
+                      echoCommand(cmd);
                       if (!cmd.trim()) return;
-                      printText(`$ ${cmd}`);
                       history.push(cmd);
                       historyIndex = history.length;
 
                       try {
-                          const response = await fetch(API_URL, {
+                          const res = await fetch(API_URL, {
                               method: 'POST',
                               headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ token: TOKEN, cmd: cmd })
+                              body: JSON.stringify({ token: TOKEN, cmd })
                           });
-                          const data = await response.json();
+                          const data = await res.json();
                           if (data.status === 'ok') {
-                              if (data.salida) printText(data.salida);
+                              if (data.salida) printLine(data.salida);
                           } else {
-                              printText(`Error: ${data.salida}`, true);
+                              printLine('error: ' + data.salida, 'error');
                           }
-                      } catch (error) {
-                          printText(`Error de conexión: ${error.message}`, true);
+                      } catch (e) {
+                          printLine('error de conexión: ' + e.message, 'error');
                       }
-                      outputDiv.scrollTop = outputDiv.scrollHeight;
                   }
 
-                  inputField.addEventListener('keydown', function(e) {
+                  inputField.addEventListener('keydown', (e) => {
                       if (e.key === 'Enter') {
                           const cmd = inputField.value;
                           inputField.value = '';
                           executeCommand(cmd);
                       } else if (e.key === 'ArrowUp') {
                           e.preventDefault();
-                          if (historyIndex > 0) { historyIndex--; inputField.value = history[historyIndex]; }
+                          if (historyIndex > 0) {
+                              historyIndex--;
+                              inputField.value = history[historyIndex];
+                          }
                       } else if (e.key === 'ArrowDown') {
                           e.preventDefault();
-                          if (historyIndex < history.length - 1) { historyIndex++; inputField.value = history[historyIndex]; }
-                          else { historyIndex = history.length; inputField.value = ''; }
+                          if (historyIndex < history.length - 1) {
+                              historyIndex++;
+                              inputField.value = history[historyIndex];
+                          } else {
+                              historyIndex = history.length;
+                              inputField.value = '';
+                          }
                       }
                   });
-                  document.body.addEventListener('click', () => { inputField.focus(); });
+                  document.body.addEventListener('click', () => inputField.focus());
               </script>
           </body>
           </html>
           EOF
+          # Inyectar el token real en el HTML
+          sed -i "s|__TOKEN_WEB__|${TOKEN_WEB}|g" terminal.html
 
-      # --- PASO 2: CREAR EL SERVIDOR PYTHON (MODIFICADO) ---
-      - name: Crear archivo del servidor Python
+      # ---------------------------------------------------------------
+      # 3) CREAR SERVIDOR PYTHON
+      # ---------------------------------------------------------------
+      - name: Crear servidor Python
         run: |
           cat << 'EOF' > server.py
           from fastapi import FastAPI, HTTPException
           from fastapi.responses import FileResponse
           from pydantic import BaseModel
           import subprocess
-          import os
 
           app = FastAPI()
-          TOKEN_SECRETO = "MiTokenSuperSecreto123" # <--- CAMBIA ESTO
+          TOKEN_SECRETO = "__TOKEN_WEB__"
 
           class Comando(BaseModel):
               token: str
               cmd: str
 
-          # NUEVO: Sirve el archivo HTML cuando entras a la raíz
           @app.get("/")
           def read_root():
               return FileResponse("terminal.html")
@@ -141,30 +250,129 @@ jobs:
               if datos.token != TOKEN_SECRETO:
                   raise HTTPException(status_code=401, detail="Token incorrecto")
               try:
-                  resultado = subprocess.run(
-                      datos.cmd, shell=True, capture_output=True, text=True, timeout=60
+                  r = subprocess.run(
+                      datos.cmd, shell=True, capture_output=True,
+                      text=True, timeout=60
                   )
-                  salida = resultado.stdout + resultado.stderr
-                  return {"status": "ok", "salida": salida if salida else "Comando ejecutado sin salida."}
+                  out = r.stdout + r.stderr
+                  return {"status": "ok", "salida": out or "OK"}
               except subprocess.TimeoutExpired:
-                  return {"status": "error", "salida": "El comando tardó más de 60 segundos."}
+                  return {"status": "error", "salida": "Timeout 60s"}
               except Exception as e:
                   return {"status": "error", "salida": str(e)}
           EOF
+          sed -i "s|__TOKEN_WEB__|${TOKEN_WEB}|g" server.py
 
+      # ---------------------------------------------------------------
+      # 4) INSTALAR CLOUDFLARED Y LEVANTAR
+      # ---------------------------------------------------------------
       - name: Instalar Cloudflared
         run: |
           wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
           sudo dpkg -i cloudflared-linux-amd64.deb
 
-      - name: Levantar servidor y Túnel Cloudflare
+      - name: Levantar servidor y túnel
         run: |
-          uvicorn server:app --host 127.0.0.1 --port 8000 &
+          uvicorn server:app --host 127.0.0.1 --port 8000 > uvicorn.log 2>&1 &
+          sleep 2
           cloudflared tunnel --url http://127.0.0.1:8000 > cloudflare.log 2>&1 &
           sleep 10
           echo "=== URL DE TU TERMINAL WEB ==="
-          grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' cloudflare.log | head -n 1
+          grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' cloudflare.log | head -n1
           echo "=============================="
 
-      - name: Mantener vivo
-        run: sleep 21600
+      # ---------------------------------------------------------------
+      # 5) LOOP: backup cada 5h30m y salir para relevo
+      # ---------------------------------------------------------------
+      - name: Loop de backup y relevo
+        id: loop
+        run: |
+          set -e
+          START=$(date +%s)
+          DEADLINE=$((START + JOB_DEADLINE_MIN*60))
+
+          while true; do
+            now=$(date +%s)
+            if [ "$now" -ge "$DEADLINE" ]; then
+              echo "⏰ Cerca del timeout del job, forzando backup"
+              break
+            fi
+            sleep 300   # revisar cada 5 min
+            now=$(date +%s)
+            if [ $((now - START)) -ge "$INTERVAL" ]; then
+              echo "✅ 5h30m cumplidas → preparando backup"
+              break
+            fi
+          done
+
+          # --- BACKUP ---
+          echo "Comprimiendo workspace..."
+          cd "$GITHUB_WORKSPACE"
+          TS=$(date -u +%Y%m%dT%H%M%SZ)
+          TAR_NAME="estado-${TS}.tar.gz"
+          tar -czf "/tmp/${TAR_NAME}" \
+            --exclude='.git' \
+            --exclude='node_modules' \
+            --exclude='__pycache__' \
+            --exclude='*.log' \
+            . || true
+
+          SIZE=$(stat -c%s "/tmp/${TAR_NAME}")
+          echo "Backup: ${TAR_NAME} (${SIZE} bytes)"
+
+          # Subir el tar
+          echo "Subiendo tar a S3..."
+          code=$(curl -s -o /tmp/up_tar.log -w "%{http_code}" \
+            -X PUT \
+            -H "Content-Type: application/gzip" \
+            --data-binary "@/tmp/${TAR_NAME}" \
+            "${S3_BASE}/${S3_PREFIX}/${TAR_NAME}")
+          echo "S3 (tar) -> HTTP $code"
+          cat /tmp/up_tar.log || true
+
+          if [ "$code" != "200" ] && [ "$code" != "201" ] && [ "$code" != "204" ]; then
+            echo "⚠️ Fallo subiendo tar"
+            exit 1
+          fi
+
+          # Actualizar puntero latest.txt (solo tras tar OK)
+          echo "$TAR_NAME" > /tmp/latest.txt
+          echo "Actualizando puntero latest.txt..."
+          code2=$(curl -s -o /tmp/up_latest.log -w "%{http_code}" \
+            -X PUT \
+            -H "Content-Type: text/plain" \
+            --data-binary "@/tmp/latest.txt" \
+            "${S3_BASE}/${S3_PREFIX}/latest.txt")
+          echo "S3 (latest) -> HTTP $code2"
+          cat /tmp/up_latest.log || true
+
+          # Limpieza opcional: borrar backups muy viejos (>7 días)
+          # Como el bucket es permisivo, puedes listar y borrar.
+          # Descomenta si quieres auto-limpieza:
+          # curl -s "${S3_BASE}/${S3_PREFIX}/" | grep -o 'estado-[0-9TZ]*\.tar\.gz' | \
+          #   sort | head -n -10 | while read old; do
+          #     curl -s -X DELETE "${S3_BASE}/${S3_PREFIX}/${old}" || true
+          #   done
+
+          echo "🎯 Backup completo. Terminando run para relevo."
+
+      # ---------------------------------------------------------------
+      # 6) BACKUP DE EMERGENCIA si algo falla antes del loop
+      # ---------------------------------------------------------------
+      - name: Backup de emergencia
+        if: always() && steps.loop.outcome != 'success'
+        run: |
+          cd "$GITHUB_WORKSPACE" || exit 0
+          TS=$(date -u +%Y%m%dT%H%M%SZ)
+          TAR_NAME="estado-emerg-${TS}.tar.gz"
+          tar -czf "/tmp/${TAR_NAME}" --exclude='.git' . 2>/dev/null || true
+          if [ -f "/tmp/${TAR_NAME}" ]; then
+            curl -s -X PUT -H "Content-Type: application/gzip" \
+              --data-binary "@/tmp/${TAR_NAME}" \
+              "${S3_BASE}/${S3_PREFIX}/${TAR_NAME}" || true
+            echo "$TAR_NAME" > /tmp/latest.txt
+            curl -s -X PUT -H "Content-Type: text/plain" \
+              --data-binary "@/tmp/latest.txt" \
+              "${S3_BASE}/${S3_PREFIX}/latest.txt" || true
+            echo "Backup de emergencia subido: ${TAR_NAME}"
+          fi
