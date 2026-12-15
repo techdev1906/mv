@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="es" data-mv-version="2">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>mv terminal</title>
+<style>
+    :root {
+        --bg: #000000; --fg: #e6e6e6; --prompt: #26a269; --cursor: #9a9a9a;
+        --sel: #3a5f8a; --err: #ff5555; --warn: #c4a000;
+        --bar: #0d0d0d; --line: #222222; --key: #161616;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+        margin: 0; padding: 0; height: 100%; height: 100dvh;
+        background: var(--bg); color: var(--fg);
+        font-family: 'Roboto Mono', 'Droid Sans Mono', Menlo, Consolas, 'Courier New', monospace;
+        font-size: 14px; line-height: 1.32; overflow: hidden;
+        -webkit-font-smoothing: antialiased;
+    }
+    body { display: flex; flex-direction: column; }
+
+    #barra {
+        flex: 0 0 auto; display: flex; justify-content: space-between; align-items: center;
+        gap: 8px; padding: 4px 8px; background: var(--bar);
+        border-bottom: 1px solid var(--line); font-size: 11px; color: #9e9e9e;
+    }
+    #estado { display: flex; align-items: center; gap: 6px; min-width: 0;
+              white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .punto { width: 8px; height: 8px; border-radius: 50%; background: #777; flex: 0 0 auto; }
+    .punto.ok { background: #2ec27e; box-shadow: 0 0 6px #2ec27e; }
+    .punto.medio { background: var(--warn); }
+    .punto.mal { background: var(--err); }
+    #sysinfo { white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+               flex: 0 1 auto; text-align: right; }
+
+    #pantalla {
+        flex: 1 1 auto; overflow-y: auto; padding: 6px 8px;
+        white-space: pre-wrap; word-break: break-all; scrollbar-width: thin;
+    }
+    .ln { min-height: 1.32em; }
+
+    /* paleta ANSI (16 colores) */
+    .c0 {color:#404040} .c1 {color:#cc0000} .c2 {color:#4e9a06} .c3 {color:#c4a000}
+    .c4 {color:#3465a4} .c5 {color:#75507b} .c6 {color:#06989a} .c7 {color:#d3d7cf}
+    .c8 {color:#555753} .c9 {color:#ef2929} .c10 {color:#8ae234} .c11 {color:#fce94f}
+    .c12 {color:#729fcf} .c13 {color:#ad7fa8} .c14 {color:#34e2e2} .c15 {color:#eeeeec}
+    .negrita { font-weight: 700 } .italica { font-style: italic } .subrayado { text-decoration: underline }
+    .c1.bg, .bg0 {background:#202020} .bg1 {background:#cc0000} .bg2 {background:#4e9a06}
+    .bg3 {background:#c4a000} .bg4 {background:#3465a4} .bg5 {background:#75507b}
+    .bg6 {background:#06989a} .bg7 {background:#d3d7cf}
+
+    #linea {
+        flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
+        padding: 4px 8px; border-top: 1px solid var(--line);
+    }
+    #prompt { color: var(--prompt); white-space: pre; user-select: none; }
+    #entrada {
+        flex: 1 1 auto; background: transparent; border: none; outline: none;
+        color: var(--fg); font: inherit; caret-color: var(--cursor); padding: 0;
+    }
+
+    #teclas {
+        flex: 0 0 auto; display: flex; gap: 6px; overflow-x: auto;
+        padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); background: var(--bg);
+    }
+    #teclas button {
+        flex: 0 0 auto; background: var(--key); color: var(--fg);
+        border: 1px solid #2a2a2a; border-radius: 6px; padding: 7px 12px;
+        font: inherit; font-size: 13px; cursor: pointer;
+    }
+    #teclas button:active { background: #2e2e2e; }
+
+    ::selection { background: var(--sel); color: #fff; }
+</style>
+</head>
+<body>
+    <div id="barra">
+        <span id="estado"><span class="punto medio" id="punto"></span><span id="estado_txt">conectando…</span></span>
+        <span id="sysinfo">—</span>
+    </div>
+    <div id="pantalla"></div>
+    <div id="linea">
+        <span id="prompt">&#10095;</span>
+        <input id="entrada" type="text" autocomplete="off" autocorrect="off"
+               autocapitalize="off" spellcheck="false" enterkeyhint="send">
+    </div>
+    <div id="teclas">
+        <button data-k="esc" title="Escape">ESC</button>
+        <button data-k="tab" title="Autocompletar">TAB</button>
+        <button data-k="ctrlc" title="Interrumpir (SIGINT)">CTRL+C</button>
+        <button data-k="up" title="Historial anterior">&#8593;</button>
+        <button data-k="down" title="Historial siguiente">&#8595;</button>
+        <button data-s="|">|</button>
+        <button data-s="/">/</button>
+        <button data-s="-">-</button>
+        <button data-s="~">~</button>
+        <button data-s=".">.</button>
+        <button data-s=";">;</button>
+        <button data-s="&amp;">&amp;</button>
+        <button data-s="'">'</button>
+        <button data-s='"'>"</button>
+        <button data-k="limpiar" title="Vaciar la pantalla">LIMPIAR</button>
+    </div>
+<script>
+"use strict";
+
+const TOKEN  = "__TOKEN_WEB__";
+const URL_WS = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
+
+// ------------------------------------------------------------------ DOM
+const $ = (id) => document.getElementById(id);
+const pantalla = $("pantalla"), entrada = $("entrada"),
+      punto = $("punto"), estadoTxt = $("estado_txt"), sysinfo = $("sysinfo");
+
+// ------------------------------------------------------------------ render ANSI
+let lineaEl = null;
+let sobrescribir = false;               // tras \r: lo próximo reemplaza la línea
+const estilos = { fg: null, bg: null, b: false, i: false, u: false };
+
+const PALETA_FG = { 30:"c0",31:"c1",32:"c2",33:"c3",34:"c4",35:"c5",36:"c6",37:"c7",
+                    90:"c8",91:"c9",92:"c10",93:"c11",94:"c12",95:"c13",96:"c14",97:"c15" };
+const PALETA_BG = { 40:"bg0",41:"bg1",42:"bg2",43:"bg3",44:"bg4",45:"bg5",46:"bg6",47:"bg7" };
+
+function claseActual() {
+    const l = [];
+    if (estilos.fg) l.push(estilos.fg);
+    if (estilos.bg) l.push(estilos.bg);
+    if (estilos.b)  l.push("negrita");
+    if (estilos.i)  l.push("italica");
+    if (estilos.u)  l.push("subrayado");
+    return l.join(" ");
+}
+function nuevaLinea() {
+    lineaEl = document.createElement("div");
+    lineaEl.className = "ln";
+    pantalla.appendChild(lineaEl);
+    while (pantalla.childElementCount > 3000) pantalla.removeChild(pantalla.firstChild);
+}
+function textoALinea(t) {
+    if (!lineaEl) nuevaLinea();
+    const span = document.createElement("span");
+    const c = claseActual();
+    if (c) span.className = c;
+    span.textContent = t;
+    lineaEl.appendChild(span);
+}
+function limpiarPantalla() { pantalla.textContent = ""; lineaEl = null; }
+
+function aplicarCSI(sec) {
+    if (!sec) return;
+    const fin = sec[sec.length - 1];
+    const cuerpo = sec.slice(0, -1);
+    if (fin === "m") {
+        const partes = cuerpo === "" ? ["0"] : cuerpo.split(";");
+        for (const p of partes) {
+            const k = parseInt(p, 10) || 0;
+            if (k === 0)  { estilos.fg = estilos.bg = null; estilos.b = estilos.i = estilos.u = false; }
+            else if (k === 1 || k === 5 || k === 21) estilos.b = true;
+            else if (k === 2 || k === 22) estilos.b = false;
+            else if (k === 3)  estilos.i = true;
+            else if (k === 23) estilos.i = false;
+            else if (k === 4)  estilos.u = true;
+            else if (k === 24) estilos.u = false;
+            else if (k === 39) estilos.fg = null;
+            else if (k === 49) estilos.bg = null;
+            else if (PALETA_FG[k]) estilos.fg = PALETA_FG[k];
+            else if (PALETA_BG[k]) estilos.bg = PALETA_BG[k];
+        }
+    } else if (fin === "J") {
+        limpiarPantalla();
+    } else if (fin === "K") {
+        if (lineaEl) lineaEl.textContent = "";
+    }
+    // A/B/C/D/H/f y demás: se ignoran con elegancia
+}
+
+let pegado = true;
+pantalla.addEventListener("scroll", () => {
+    pegado = pantalla.scrollHeight - pantalla.scrollTop - pantalla.clientHeight < 40;
+});
+function autoscroll() { if (pegado) pantalla.scrollTop = pantalla.scrollHeight; }
+
+function procesar(texto) {
+    if (!texto) return;
+    let i = 0;
+    const n = texto.length;
+    while (i < n) {
+        const ch = texto[i];
+        if (ch === "\x1b") {
+            if (texto[i + 1] === "[") {
+                // CSI: bytes de parámetro (0x20–0x3F) + byte final (0x40–0x7E)
+                let j = i + 2, sec = "";
+                while (j < n) {
+                    const c = texto[j];
+                    if (c >= "@" && c <= "~") { sec += c; j++; break; }  // byte final
+                    if (c < " " || c > "~") break;                        // fuera de CSI: abortar
+                    sec += c;
+                    j++;
+                }
+                aplicarCSI(sec);
+                i = j;
+                continue;
+            }
+            if (texto[i + 1] === "]") {
+                // OSC (título de ventana, etc.): saltar hasta BEL o ST
+                let j = i + 2;
+                while (j < n && texto[j] !== "\x07" &&
+                       !(texto[j] === "\x1b" && texto[j + 1] === "\\")) {
+                    j++;
+                }
+                if (j < n) j += (texto[j] === "\x07") ? 1 : 2;
+                i = j;
+                continue;
+            }
+            i += 2; // ESC suelto u otra secuencia: ignorar
+            continue;
+        }
+        if (ch === "\n") { nuevaLinea(); sobrescribir = false; i++; continue; }
+        if (ch === "\r") { sobrescribir = true; i++; continue; }
+        if (ch === "\b") {
+            if (lineaEl && lineaEl.lastChild) {
+                const ultimo = lineaEl.lastChild;
+                if (ultimo.textContent.length > 1)
+                    ultimo.textContent = ultimo.textContent.slice(0, -1);
+                else lineaEl.removeChild(ultimo);
+            }
+            i++; continue;
+        }
+        if (ch === "\t") { textoALinea("    "); i++; continue; }
+        if (ch < " " || ch === "\x7f") { i++; continue; }
+        if (sobrescribir) {
+            if (lineaEl) lineaEl.textContent = "";
+            sobrescribir = false;
+        }
+        let j = i;
+        while (j < n && texto[j] >= " " && texto[j] !== "\x7f") j++;
+        textoALinea(texto.slice(i, j));
+        i = j;
+    }
+    autoscroll();
+}
+
+// ------------------------------------------------------------------ conexión
+let ws = null, reintentos = 0, tRedimension = 0;
+
+function estado(txt, clase) {
+    estadoTxt.textContent = txt;
+    punto.className = "punto" + (clase ? " " + clase : "");
+}
+
+function conectar() {
+    estado("conectando…", "medio");
+    try { ws = new WebSocket(URL_WS); } catch (e) { programarReconexion(); return; }
+    ws.onopen = () => { ws.send(JSON.stringify({ t: "auth", token: TOKEN })); };
+    ws.onmessage = (ev) => {
+        let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+        switch (m.t) {
+            case "ok":
+                reintentos = 0; estado("listo", "ok"); enviarDimension();
+                break;
+            case "historial":
+                limpiarPantalla(); procesar(m.d || "");
+                break;
+            case "salida":
+                procesar(m.d || "");
+                break;
+            case "fin":
+                estado("sesión terminada", "mal");
+                setTimeout(() => {
+                    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "revivir" }));
+                }, 800);
+                break;
+            case "pong": break;
+        }
+    };
+    ws.onclose = () => { estado("desconectado", "mal"); programarReconexion(); };
+    ws.onerror = () => { try { ws.close(); } catch (e) {} };
+}
+function programarReconexion() {
+    const espera = Math.min(1000 * Math.pow(2, reintentos++), 15000);
+    setTimeout(conectar, espera);
+}
+
+function enviar(dato) {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "entrada", d: dato }));
+}
+function enviarDimension() {
+    // tamaño aproximado de terminal a partir del área visible (fuente mono 14px)
+    const cols = Math.max(40, Math.floor(pantalla.clientWidth / 8.4));
+    const rows = Math.max(10, Math.floor(pantalla.clientHeight / 18.5));
+    if (ws && ws.readyState === 1)
+        ws.send(JSON.stringify({ t: "dimension", c: cols, f: rows }));
+}
+window.addEventListener("resize", () => {
+    clearTimeout(tRedimension);
+    tRedimension = setTimeout(enviarDimension, 300);
+});
+
+// ------------------------------------------------------------------ entrada
+entrada.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+        e.preventDefault();
+        const val = entrada.value;
+        entrada.value = "";
+        if (val) enviar(val + "\n");
+    } else if (e.key === "Tab") {
+        e.preventDefault(); enviar("\t");
+    } else if (e.key === "ArrowUp") {
+        e.preventDefault(); enviar("\x1b[A");
+    } else if (e.key === "ArrowDown") {
+        e.preventDefault(); enviar("\x1b[B");
+    } else if (e.key === "Escape") {
+        e.preventDefault(); enviar("\x1b");
+    } else if (e.ctrlKey && (e.key === "c" || e.key === "C")) {
+        e.preventDefault(); enviar("\x03");
+    } else if (e.ctrlKey && (e.key === "d" || e.key === "D")) {
+        e.preventDefault(); enviar("\x04");
+    } else if (e.ctrlKey && (e.key === "l" || e.key === "L")) {
+        e.preventDefault(); enviar("\x0c");
+    }
+});
+
+function insertarEnEntrada(s) {
+    const p = entrada.selectionStart ?? entrada.value.length;
+    const q = entrada.selectionEnd ?? p;
+    entrada.value = entrada.value.slice(0, p) + s + entrada.value.slice(q);
+    const np = p + s.length;
+    entrada.setSelectionRange(np, np);
+}
+
+document.querySelectorAll("#teclas button").forEach((b) => {
+    b.addEventListener("click", (e) => {
+        e.preventDefault();
+        const k = b.dataset.k;
+        if      (k === "esc")    enviar("\x1b");
+        else if (k === "tab")   enviar("\t");
+        else if (k === "ctrlc")  enviar("\x03");
+        else if (k === "up")     enviar("\x1b[A");
+        else if (k === "down")   enviar("\x1b[B");
+        else if (k === "limpiar") { limpiarPantalla(); nuevaLinea(); }
+        else if (b.dataset.s)    insertarEnEntrada(b.dataset.s);
+        entrada.focus();
+    });
+});
+
+document.body.addEventListener("click", (e) => {
+    if (!e.target.closest("button")) entrada.focus();
+});
+
+// ------------------------------------------------------------------ barra de estado
+async function actualizarInfo() {
+    try {
+        const r = await fetch("/sistema", { headers: { "x-token": TOKEN } });
+        if (!r.ok) throw 0;
+        const s = await r.json();
+        const ram = s.ram_total_mb ? Math.round(100 * (1 - s.ram_libre_mb / s.ram_total_mb)) : "?";
+        sysinfo.textContent = "CPU " + (s.cpu ?? "?") + " · RAM " + ram + "% · disco " + (s.disco_libre_gb ?? "?") + "G";
+    } catch (e) { sysinfo.textContent = "sin datos"; }
+}
+setInterval(actualizarInfo, 30000);
+
+// ------------------------------------------------------------------ arranque
+procesar("mv terminal v2 — conectando con el servidor…\n");
+conectar();
+actualizarInfo();
+entrada.focus();
+</script>
+</body>
+</html>

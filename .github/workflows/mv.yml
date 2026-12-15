@@ -6,16 +6,21 @@ on:
     # Relanza cada 5h30m (UTC). GitHub cron puede retrasarse ~10-15 min.
     - cron: '30 */5 * * *'
 
+# El job no necesita ningún permiso del GITHUB_TOKEN
+permissions:
+  contents: read
+
 concurrency:
   group: puente-terminal
   cancel-in-progress: false   # no matar el run anterior mientras hace backup
 
 env:
-  S3_BASE:     "https://s3.todus.cu/videodown"
-  S3_PREFIX:   "x7k9m2p4q8w1"             # <-- cámbialo por algo tuyo, ofusca el path
-  TOKEN_WEB:   "MiTokenSuperSecreto123"   # <-- cámbialo (o muévelo a Secrets)
-  INTERVAL:    "19800"                    # 5h30m en segundos
-  JOB_DEADLINE_MIN: "340"                 # margen bajo timeout-minutes: 350
+  S3_BASE: "https://s3.todus.cu/videodown"
+  S3_PREFIX: ${{ secrets.S3_PREFIX || 'x7k9m2p4q8w1' }}   # cámbialo por algo tuyo (o a Secrets)
+  TOKEN_WEB: ${{ secrets.TOKEN_WEB || 'MiTokenSuperSecreto123' }}   # ¡CÁMBIALO!
+  INTERVAL: "19800"          # 5h30m en segundos
+  JOB_DEADLINE_MIN: "340"    # margen bajo timeout-minutes: 350
+  PUERTO: "8000"
 
 jobs:
   puente:
@@ -30,395 +35,49 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: Instalar dependencias
-        run: pip install fastapi uvicorn
+        run: pip install -r requirements.txt
+        timeout-minutes: 5
 
       # ---------------------------------------------------------------
       # 1) RESTAURAR ESTADO PREVIO DESDE S3
       # ---------------------------------------------------------------
       - name: Restaurar backup desde S3 (si existe)
-        run: |
-          set +e
-          LATEST_URL="${S3_BASE}/${S3_PREFIX}/latest.txt"
-          echo "Buscando puntero latest: $LATEST_URL"
-
-          code=$(curl -s -o /tmp/latest.txt -w "%{http_code}" "$LATEST_URL")
-          echo "latest.txt -> HTTP $code"
-
-          if [ "$code" = "200" ] && [ -s /tmp/latest.txt ]; then
-            TAR_NAME=$(cat /tmp/latest.txt | tr -d '\r\n ')
-            echo "Backup apuntado: $TAR_NAME"
-            TAR_URL="${S3_BASE}/${S3_PREFIX}/${TAR_NAME}"
-            code2=$(curl -s -o /tmp/backup.tar.gz -w "%{http_code}" "$TAR_URL")
-            echo "Descarga tar -> HTTP $code2"
-            if [ "$code2" = "200" ] && [ -s /tmp/backup.tar.gz ]; then
-              echo "Tamaño backup: $(stat -c%s /tmp/backup.tar.gz) bytes"
-              tar -xzf /tmp/backup.tar.gz -C "$GITHUB_WORKSPACE" 2>/dev/null \
-                && echo "✅ Backup restaurado" \
-                || echo "⚠️ No se pudo extraer (¿corrupto?)"
-            else
-              echo "⚠️ No se pudo descargar el tar apuntado"
-            fi
-          else
-            echo "No hay backup previo. Arrancando limpio."
-          fi
-          set -e
+        run: bash scripts/restore_backup.sh
+        timeout-minutes: 15
 
       # ---------------------------------------------------------------
-      # 2) CREAR HTML (UI estilo Termux) — solo si no existe
-      # ---------------------------------------------------------------
-      - name: Crear interfaz HTML (estilo Termux)
-        run: |
-          if [ -f terminal.html ]; then
-            echo "terminal.html restaurado del backup, no se sobrescribe"
-            exit 0
-          fi
-
-          cat << 'EOF' > terminal.html
-          <!DOCTYPE html>
-          <html lang="es">
-          <head>
-              <meta charset="UTF-8">
-              <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-              <title>Termux Web</title>
-              <style>
-                  :root {
-                      --bg:     #000000;
-                      --fg:     #ffffff;
-                      --prompt: #00ff00;
-                      --cursor: #a0a0a0;
-                      --sel:    #3a5f8a;
-                      --err:    #ff5555;
-                  }
-                  * { box-sizing: border-box; }
-                  html, body {
-                      margin: 0; padding: 0; height: 100%;
-                      background: var(--bg); color: var(--fg);
-                      font-family: 'Roboto Mono', 'Droid Sans Mono', 'Courier New', monospace;
-                      font-size: 14px; line-height: 1.25;
-                      overflow: hidden;
-                      -webkit-font-smoothing: antialiased;
-                      -webkit-tap-highlight-color: transparent;
-                  }
-                  body {
-                      display: flex; flex-direction: column;
-                      padding: 4px 6px 0 6px;
-                  }
-                  ::selection { background: var(--sel); color: #fff; }
-                  #output {
-                      flex: 1 1 auto; overflow-y: auto;
-                      white-space: pre-wrap; word-break: break-all;
-                      padding: 0 0 6px 0;
-                      scrollbar-width: none;
-                  }
-                  #output::-webkit-scrollbar { width: 0; height: 0; }
-                  .input-line {
-                      display: flex; align-items: center;
-                      padding: 2px 0 6px 0;
-                      background: var(--bg); border: none;
-                  }
-                  .prompt {
-                      color: var(--prompt); font-weight: normal;
-                      margin-right: 6px; user-select: none;
-                      white-space: pre;
-                  }
-                  #cmd-input {
-                      flex: 1 1 auto; background: transparent;
-                      border: none; outline: none;
-                      color: var(--fg); font: inherit;
-                      caret-color: var(--cursor); padding: 0;
-                  }
-                  #cmd-input::placeholder { color: #555; }
-                  .error { color: var(--err); }
-                  .cmd-echo { color: var(--fg); }
-                  .cmd-echo .prompt { color: var(--prompt); }
-              </style>
-          </head>
-          <body>
-              <div id="output"></div>
-              <div class="input-line">
-                  <span class="prompt">~ $</span>
-                  <input type="text" id="cmd-input"
-                         autocomplete="off" autocorrect="off"
-                         autocapitalize="off" spellcheck="false" autofocus>
-              </div>
-              <script>
-                  const API_URL = window.location.origin + "/ejecutar";
-                  const TOKEN   = "__TOKEN_WEB__";
-
-                  const outputDiv  = document.getElementById('output');
-                  const inputField = document.getElementById('cmd-input');
-                  let history = [];
-                  let historyIndex = 0;
-
-                  function printLine(text, cls = '') {
-                      const div = document.createElement('div');
-                      if (cls) div.className = cls;
-                      div.textContent = text;
-                      outputDiv.appendChild(div);
-                      outputDiv.scrollTop = outputDiv.scrollHeight;
-                  }
-
-                  function echoCommand(cmd) {
-                      const div = document.createElement('div');
-                      div.className = 'cmd-echo';
-                      const p = document.createElement('span');
-                      p.className = 'prompt';
-                      p.textContent = '~ $ ';
-                      div.appendChild(p);
-                      div.appendChild(document.createTextNode(cmd));
-                      outputDiv.appendChild(div);
-                      outputDiv.scrollTop = outputDiv.scrollHeight;
-                  }
-
-                  async function executeCommand(cmd) {
-                      echoCommand(cmd);
-                      if (!cmd.trim()) return;
-                      history.push(cmd);
-                      historyIndex = history.length;
-
-                      try {
-                          const res = await fetch(API_URL, {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ token: TOKEN, cmd })
-                          });
-                          const data = await res.json();
-                          if (data.status === 'ok') {
-                              if (data.salida) printLine(data.salida);
-                          } else {
-                              printLine('error: ' + data.salida, 'error');
-                          }
-                      } catch (e) {
-                          printLine('error de conexión: ' + e.message, 'error');
-                      }
-                  }
-
-                  inputField.addEventListener('keydown', (e) => {
-                      if (e.key === 'Enter') {
-                          const cmd = inputField.value;
-                          inputField.value = '';
-                          executeCommand(cmd);
-                      } else if (e.key === 'ArrowUp') {
-                          e.preventDefault();
-                          if (historyIndex > 0) {
-                              historyIndex--;
-                              inputField.value = history[historyIndex];
-                          }
-                      } else if (e.key === 'ArrowDown') {
-                          e.preventDefault();
-                          if (historyIndex < history.length - 1) {
-                              historyIndex++;
-                              inputField.value = history[historyIndex];
-                          } else {
-                              historyIndex = history.length;
-                              inputField.value = '';
-                          }
-                      }
-                  });
-                  document.body.addEventListener('click', () => inputField.focus());
-              </script>
-          </body>
-          </html>
-          EOF
-
-          sed -i "s|__TOKEN_WEB__|${TOKEN_WEB}|g" terminal.html
-          echo "terminal.html creado desde cero"
-
-      # ---------------------------------------------------------------
-      # 3) CREAR SERVIDOR PYTHON — solo si no existe
-      # ---------------------------------------------------------------
-      - name: Crear servidor Python
-        run: |
-          if [ -f server.py ]; then
-            echo "server.py restaurado del backup, no se sobrescribe"
-            exit 0
-          fi
-
-          cat << 'EOF' > server.py
-          from fastapi import FastAPI, HTTPException
-          from fastapi.responses import FileResponse
-          from pydantic import BaseModel
-          import subprocess
-
-          app = FastAPI()
-          TOKEN_SECRETO = "__TOKEN_WEB__"
-
-          class Comando(BaseModel):
-              token: str
-              cmd: str
-
-          @app.get("/")
-          def read_root():
-              return FileResponse("terminal.html")
-
-          @app.post("/ejecutar")
-          def ejecutar_comando(datos: Comando):
-              if datos.token != TOKEN_SECRETO:
-                  raise HTTPException(status_code=401, detail="Token incorrecto")
-              try:
-                  r = subprocess.run(
-                      datos.cmd, shell=True, capture_output=True,
-                      text=True, timeout=60
-                  )
-                  out = r.stdout + r.stderr
-                  return {"status": "ok", "salida": out or "OK"}
-              except subprocess.TimeoutExpired:
-                  return {"status": "error", "salida": "Timeout 60s"}
-              except Exception as e:
-                  return {"status": "error", "salida": str(e)}
-          EOF
-
-          sed -i "s|__TOKEN_WEB__|${TOKEN_WEB}|g" server.py
-          echo "server.py creado desde cero"
-
-      # ---------------------------------------------------------------
-      # 4) INSTALAR CLOUDFLARED
-      # ---------------------------------------------------------------
-      - name: Instalar Cloudflared
-        run: |
-          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-          sudo dpkg -i cloudflared-linux-amd64.deb
-          echo "cloudflared: $(cloudflared --version 2>&1)"
-
-      # ---------------------------------------------------------------
-      # 5) LEVANTAR SERVIDOR + TÚNEL (con espera robusta de URL)
+      # 2) LEVANTAR SERVIDOR + TÚNEL (con reintentos y vigilante)
       # ---------------------------------------------------------------
       - name: Levantar servidor y túnel
-        run: |
-          # Arrancar uvicorn
-          uvicorn server:app --host 127.0.0.1 --port 8000 > uvicorn.log 2>&1 &
-          sleep 3
-
-          # Verificar que uvicorn respondió
-          if ! curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/ | grep -q 200; then
-            echo "❌ uvicorn no responde en :8000"
-            echo "=== uvicorn.log ==="
-            cat uvicorn.log
-            exit 1
-          fi
-          echo "✅ uvicorn OK en :8000"
-
-          # Arrancar cloudflared con reintentos
-          URL=""
-          for attempt in 1 2 3; do
-            echo "--- Intento $attempt de cloudflared ---"
-            cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > cloudflare.log 2>&1 &
-            CF_PID=$!
-
-            # Esperar hasta 45s a que aparezca la URL
-            for i in $(seq 1 45); do
-              URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' cloudflare.log | head -n1)
-              if [ -n "$URL" ]; then
-                break
-              fi
-              sleep 1
-            done
-
-            if [ -n "$URL" ]; then
-              echo "✅ URL obtenida en intento $attempt"
-              break
-            fi
-
-            echo "⚠️ Intento $attempt sin URL, matando cloudflared y reintentando"
-            kill $CF_PID 2>/dev/null || true
-            sleep 3
-          done
-
-          if [ -z "$URL" ]; then
-            echo "❌ No se pudo obtener URL del túnel tras 3 intentos"
-            echo "=== cloudflare.log completo ==="
-            cat cloudflare.log
-            exit 1
-          fi
-
-          echo "=== URL DE TU TERMINAL WEB ==="
-          echo "$URL"
-          echo "=============================="
+        id: servidor
+        run: bash scripts/start_tunnel.sh
+        timeout-minutes: 10
 
       # ---------------------------------------------------------------
-      # 6) LOOP: backup cada 5h30m y salir para relevo
+      # 3) LOOP: esperar el intervalo y hacer backup de relevo
       # ---------------------------------------------------------------
-      - name: Loop de backup y relevo
+      - name: Loop de espera y backup de relevo
         id: loop
-        run: |
-          set -e
-          START=$(date +%s)
-          DEADLINE=$((START + JOB_DEADLINE_MIN*60))
-
-          while true; do
-            now=$(date +%s)
-            if [ "$now" -ge "$DEADLINE" ]; then
-              echo "⏰ Cerca del timeout del job, forzando backup"
-              break
-            fi
-            sleep 300
-            now=$(date +%s)
-            if [ $((now - START)) -ge "$INTERVAL" ]; then
-              echo "✅ 5h30m cumplidas → preparando backup"
-              break
-            fi
-          done
-
-          # --- BACKUP ---
-          echo "Comprimiendo workspace..."
-          cd "$GITHUB_WORKSPACE"
-          TS=$(date -u +%Y%m%dT%H%M%SZ)
-          TAR_NAME="estado-${TS}.tar.gz"
-          tar -czf "/tmp/${TAR_NAME}" \
-            --exclude='.git' \
-            --exclude='node_modules' \
-            --exclude='__pycache__' \
-            --exclude='*.log' \
-            . || true
-
-          SIZE=$(stat -c%s "/tmp/${TAR_NAME}")
-          echo "Backup: ${TAR_NAME} (${SIZE} bytes)"
-
-          echo "Subiendo tar a S3..."
-          code=$(curl -s -o /tmp/up_tar.log -w "%{http_code}" \
-            -X PUT \
-            -H "Content-Type: application/gzip" \
-            --data-binary "@/tmp/${TAR_NAME}" \
-            "${S3_BASE}/${S3_PREFIX}/${TAR_NAME}")
-          echo "S3 (tar) -> HTTP $code"
-          cat /tmp/up_tar.log || true
-
-          if [ "$code" != "200" ] && [ "$code" != "201" ] && [ "$code" != "204" ]; then
-            echo "⚠️ Fallo subiendo tar"
-            exit 1
-          fi
-
-          echo "$TAR_NAME" > /tmp/latest.txt
-          echo "Actualizando puntero latest.txt..."
-          code2=$(curl -s -o /tmp/up_latest.log -w "%{http_code}" \
-            -X PUT \
-            -H "Content-Type: text/plain" \
-            --data-binary "@/tmp/latest.txt" \
-            "${S3_BASE}/${S3_PREFIX}/latest.txt")
-          echo "S3 (latest) -> HTTP $code2"
-          cat /tmp/up_latest.log || true
-
-          echo "🎯 Backup completo. Terminando run para relevo."
+        run: bash scripts/loop_backup.sh
+        timeout-minutes: 340
 
       # ---------------------------------------------------------------
-      # 7) BACKUP DE EMERGENCIA si algo falla antes del loop
+      # 4) RESUMEN DEL JOB (URL del túnel y estado)
+      # ---------------------------------------------------------------
+      - name: Resumen del job
+        if: always()
+        run: bash scripts/resumen.sh
+
+      # ---------------------------------------------------------------
+      # 5) BACKUP DE EMERGENCIA si algo falló antes del relevo
       # ---------------------------------------------------------------
       - name: Backup de emergencia
         if: always() && steps.loop.outcome != 'success'
-        run: |
-          cd "$GITHUB_WORKSPACE" || exit 0
-          TS=$(date -u +%Y%m%dT%H%M%SZ)
-          TAR_NAME="estado-emerg-${TS}.tar.gz"
-          tar -czf "/tmp/${TAR_NAME}" --exclude='.git' . 2>/dev/null || true
-          if [ -f "/tmp/${TAR_NAME}" ]; then
-            curl -s -X PUT -H "Content-Type: application/gzip" \
-              --data-binary "@/tmp/${TAR_NAME}" \
-              "${S3_BASE}/${S3_PREFIX}/${TAR_NAME}" || true
-            echo "$TAR_NAME" > /tmp/latest.txt
-            curl -s -X PUT -H "Content-Type: text/plain" \
-              --data-binary "@/tmp/latest.txt" \
-              "${S3_BASE}/${S3_PREFIX}/latest.txt" || true
-            echo "Backup de emergencia subido: ${TAR_NAME}"
-          fi
+        run: bash scripts/emergency_backup.sh
+        timeout-minutes: 15
